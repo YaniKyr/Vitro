@@ -10,7 +10,7 @@
 # default, which a client that sets nothing itself gets, and prints the docker
 # options that give a container exactly that share.
 #
-#   sudo ./mps_split.sh N [memory per share, e.g. 400M]
+#   sudo ./mps_split.sh N [memory per share, e.g. 400M or 2G]
 #   GPU=0 DEV=0    GPU index (selects the daemon), device ordinal as the daemon sees it
 #
 # Without a memory size the GPU's currently free memory is divided by N, less
@@ -36,15 +36,19 @@ export CUDA_MPS_PROTOCOL_VERSION=2
 ctl() { echo "$*" | nvidia-cuda-mps-control; }
 
 [[ $N =~ ^[0-9]+$ ]] && [ "$N" -ge 1 ] || { echo "ERROR: N must be a positive whole number"; exit 1; }
-ctl get_default_active_thread_percentage >/dev/null 2>&1 \
-  || { echo "ERROR: no MPS daemon answers in $CUDA_MPS_PIPE_DIRECTORY (see mps_version.sh)"; exit 1; }
+[ -S "$CUDA_MPS_PIPE_DIRECTORY/control" ] \
+  || { echo "ERROR: no MPS control socket in $CUDA_MPS_PIPE_DIRECTORY: the daemon is not running" \
+            "(setup_nvidia_node.sh starts it; see mps_version.sh)"; exit 1; }
+out=$(ctl get_default_active_thread_percentage 2>&1) \
+  || { echo "ERROR: the MPS daemon in $CUDA_MPS_PIPE_DIRECTORY does not answer (run as root?): $out"; exit 1; }
 PCT=$((100 / N))
 [ "$PCT" -ge 1 ] || { echo "ERROR: a GPU cannot be divided into $N shares"; exit 1; }
 if [ -z "$MEM" ]; then
   free=$(nvidia-smi -i "$GPU" --query-gpu=memory.free --format=csv,noheader,nounits)
   MEM="$((free / N - 16))M"
 fi
-[[ $MEM =~ ^[1-9][0-9]*[KMG]?$ ]] || { echo "ERROR: invalid memory limit '$MEM' (is the GPU nearly full?)"; exit 1; }
+[[ $MEM =~ ^[1-9][0-9]*[MG]$ ]] \
+  || { echo "ERROR: invalid memory limit '$MEM': a whole number plus M or G (is the GPU nearly full?)"; exit 1; }
 
 if [ -n "$(ctl get_server_list 2>/dev/null | tr -d '[:space:]')" ]; then
   echo "WARN: an MPS server is running on GPU $GPU; the new defaults apply from the next one" \
