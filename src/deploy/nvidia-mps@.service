@@ -1,5 +1,8 @@
 # /etc/systemd/system/nvidia-mps@.service
 # One MPS control daemon per GPU; instance name = GPU index (e.g. nvidia-mps@0).
+# MPS protocol 2, the only one drivers older than 620 (e.g. 535) offer: there are
+# no namespaces; SM and memory limits are set per client through
+# CUDA_MPS_ACTIVE_THREAD_PERCENTAGE and CUDA_MPS_PINNED_DEVICE_MEM_LIMIT.
 [Unit]
 Description=NVIDIA MPS control daemon for GPU %i
 After=nvidia-persistenced.service
@@ -10,13 +13,13 @@ Environment=CUDA_VISIBLE_DEVICES=%i
 Environment=CUDA_MPS_PIPE_DIRECTORY=/var/run/nvidia-mps/gpu%i
 Environment=CUDA_MPS_LOG_DIRECTORY=/var/log/nvidia-mps/gpu%i
 ExecStartPre=/bin/mkdir -p /var/run/nvidia-mps/gpu%i /var/log/nvidia-mps/gpu%i
-# Protocol 3 (namespaces, SM partitions) where the driver's control binary offers
-# it; an older binary ignores the variable and runs the legacy protocol 2.
-# deploy/mps_version.sh reports which one a node ended up with.
-Environment=CUDA_MPS_PROTOCOL_VERSION=3
+# Pin protocol 2. An older control binary ignores the variable (it only knows
+# protocol 2); a newer one would otherwise be free to start a protocol 3 daemon.
+# deploy/mps_version.sh reports what a node ended up with.
+Environment=CUDA_MPS_PROTOCOL_VERSION=2
 ExecStart=/usr/bin/nvidia-cuda-mps-control -d
-# A protocol 3 daemon is stopped with -q, a legacy one with the "quit" command.
-ExecStop=/bin/sh -c 'if /usr/bin/nvidia-cuda-mps-control device list >/dev/null 2>&1; then exec /usr/bin/nvidia-cuda-mps-control -q; fi; echo quit | /usr/bin/nvidia-cuda-mps-control'
+# A protocol 2 daemon is stopped with the "quit" command.
+ExecStop=/bin/sh -c 'echo quit | /usr/bin/nvidia-cuda-mps-control'
 Restart=on-failure
 
 [Install]

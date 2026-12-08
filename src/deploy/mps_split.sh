@@ -1,56 +1,67 @@
 #!/usr/bin/env bash
-# mps_split.sh - divide one GPU evenly into N MPS namespaces.
+# mps_split.sh - divide one GPU evenly into N shares (MPS protocol 2).
 #
-# Each namespace gets its own SM partition (the GPU's chunks divided by N,
-# rounded down; chunks left over stay unallocated) and the same memory limit.
-# Existing namespaces and SM partitions of the server are replaced, so no
-# client may be attached. Needs MPS protocol 3 (see mps_version.sh) and root.
+# Protocol 2 has no namespaces and no SM partitions. The limits belong to each
+# client, through two variables in the client's environment:
+#   CUDA_MPS_ACTIVE_THREAD_PERCENTAGE   share of the SMs the client may use
+#   CUDA_MPS_PINNED_DEVICE_MEM_LIMIT    GPU memory the client may allocate (0=400M)
+# This script works out the share of 1/N of the GPU (SM percentage = 100 / N,
+# rounded down; the same memory limit for every share), sets it as the daemon's
+# default, which a client that sets nothing itself gets, and prints the docker
+# options that give a container exactly that share.
 #
-#   sudo ./mps_split.sh N [memory per namespace, e.g. 400M]
-#   SERVER=vitro GPU=0 PREFIX=ns   server name, GPU index, namespace name prefix
+#   sudo ./mps_split.sh N [memory per share, e.g. 400M]
+#   GPU=0 DEV=0    GPU index (selects the daemon), device ordinal as the daemon sees it
 #
 # Without a memory size the GPU's currently free memory is divided by N, less
-# 16 MiB each. Namespaces are named <PREFIX>1 .. <PREFIX>N; a container joins
-# one through its pipe directory (see container/entrypoint.sh).
+# 16 MiB each.
+#
+# What differs from MPS namespaces (protocol 3):
+#   - The percentage caps how many SMs a client uses; it does not reserve SMs.
+#     The SMs of different clients are not disjoint, and the shares are not
+#     isolated from each other the way SM partitions are.
+#   - A limit applies to each client PROCESS, not to a container as a whole.
+#   - A client can set its own variables and so override the default. The
+#     container's environment is trusted: whoever starts it sets the limits.
+#   - Daemon defaults reach only the NEXT MPS server. A server that is already
+#     running (it exits after its last client) keeps the limits it started with.
 set -euo pipefail
 
-N=${1:?usage: mps_split.sh N [memory per namespace]}
+N=${1:?usage: mps_split.sh N [memory per share]}
 MEM=${2:-}
-SERVER=${SERVER:-vitro}; GPU=${GPU:-0}; PREFIX=${PREFIX:-ns}
+GPU=${GPU:-0}
+DEV=${DEV:-0}   # the unit starts the daemon with CUDA_VISIBLE_DEVICES=<GPU>, so its device is 0
 export CUDA_MPS_PIPE_DIRECTORY=${CUDA_MPS_PIPE_DIRECTORY:-/var/run/nvidia-mps/gpu$GPU}
-export CUDA_MPS_PROTOCOL_VERSION=3
-ctl() { nvidia-cuda-mps-control "$@"; }
+export CUDA_MPS_PROTOCOL_VERSION=2
+ctl() { echo "$*" | nvidia-cuda-mps-control; }
 
-ctl device list >/dev/null 2>&1 || { echo "ERROR: no protocol 3 MPS daemon in $CUDA_MPS_PIPE_DIRECTORY"; exit 1; }
-IFS=, read -r _ _ _ UUID _ SMS CHUNKS _ < <(ctl device list --format=csv,noheader | awk -F, '$2 == "-"' | head -n1)
-PER=$((CHUNKS / N))
-[ "$PER" -ge 1 ] || { echo "ERROR: $CHUNKS chunks cannot be divided into $N partitions"; exit 1; }
+[[ $N =~ ^[0-9]+$ ]] && [ "$N" -ge 1 ] || { echo "ERROR: N must be a positive whole number"; exit 1; }
+ctl get_default_active_thread_percentage >/dev/null 2>&1 \
+  || { echo "ERROR: no MPS daemon answers in $CUDA_MPS_PIPE_DIRECTORY (see mps_version.sh)"; exit 1; }
+PCT=$((100 / N))
+[ "$PCT" -ge 1 ] || { echo "ERROR: a GPU cannot be divided into $N shares"; exit 1; }
 if [ -z "$MEM" ]; then
   free=$(nvidia-smi -i "$GPU" --query-gpu=memory.free --format=csv,noheader,nounits)
   MEM="$((free / N - 16))M"
 fi
+[[ $MEM =~ ^[1-9][0-9]*[KMG]?$ ]] || { echo "ERROR: invalid memory limit '$MEM' (is the GPU nearly full?)"; exit 1; }
 
-ctl server list --format=csv,noheader | grep -q "^$SERVER," || ctl server create "$SERVER" --uid=0
-if ctl client list --format=csv,noheader | awk -F, -v s="$SERVER" '$2 == s' | grep -q .; then
-  echo "ERROR: server $SERVER has clients attached; stop them first"; exit 1
+if [ -n "$(ctl get_server_list 2>/dev/null | tr -d '[:space:]')" ]; then
+  echo "WARN: an MPS server is running on GPU $GPU; the new defaults apply from the next one" \
+       "(after its last client has exited)"
 fi
-# Remove what is there: a partition cannot go while a namespace refers to it.
-ctl namespace list --server="$SERVER" --format=csv,noheader | cut -d, -f1 | sort -u | while read -r ns; do
-  [ "$ns" = default ] && continue
-  ctl namespace set "$ns" --server="$SERVER" --device="$UUID" --sm-partition=none >/dev/null 2>&1 || true
-  ctl namespace delete "$ns" --server="$SERVER" >/dev/null
-done
-ctl sm-partition list --server="$SERVER" --format=csv,noheader | awk -F, '$3 != "-" {print $3}' | while read -r part; do
-  ctl sm-partition delete "$part" --server="$SERVER" --device="$UUID" >/dev/null
-done
+ctl set_default_active_thread_percentage "$PCT" >/dev/null
+ctl set_default_device_pinned_mem_limit "$DEV" "$MEM" >/dev/null
 
-for i in $(seq 1 "$N"); do
-  ns="$PREFIX$i"
-  ctl sm-partition create "$ns" --server="$SERVER" --device="$UUID" --chunks="$PER" >/dev/null
-  ctl namespace create "$ns" --server="$SERVER" >/dev/null
-  ctl namespace set "$ns" --server="$SERVER" --device="$UUID" --sm-partition="$ns" >/dev/null
-  ctl namespace set "$ns" --server="$SERVER" --pinned-memory-limit="$MEM" >/dev/null
-done
-echo "GPU $GPU ($SMS SMs, $CHUNKS chunks): $N namespaces of $((PER * SMS / CHUNKS)) SMs and $MEM on server $SERVER," \
-     "$(((CHUNKS - PER * N) * SMS / CHUNKS)) SMs unallocated"
-ctl namespace list --server="$SERVER" --format=csv,noheader | awk -F, '$1 != "default" {print "  " $2 "/" $1, $4, $11, $9}'
+# Read the defaults back: a daemon that rejected a command must not pass as configured.
+got_pct=$(ctl get_default_active_thread_percentage | tr -d '[:space:]')
+got_mem=$(ctl get_default_device_pinned_mem_limit "$DEV" | tr -d '\n')
+awk -v a="$got_pct" -v b="$PCT" 'BEGIN { exit !(a != "" && a + 0 == b + 0) }' \
+  || { echo "ERROR: the daemon reports active thread percentage '$got_pct', expected $PCT"; exit 1; }
+
+echo "GPU $GPU: $N shares of $PCT% of the SMs and $MEM each, $((100 - PCT * N))% of the SMs unassigned (MPS protocol 2)"
+echo "daemon defaults: active thread percentage $got_pct, pinned memory limit ${got_mem:-?}"
+echo "container options for one share:"
+echo "  -v $CUDA_MPS_PIPE_DIRECTORY:/run/nvidia-mps -e CUDA_MPS_PIPE_DIRECTORY=/run/nvidia-mps" \
+     "-e CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=$PCT -e CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=$DEV=$MEM" \
+     "-e VITRO_MEM_CAP=$MEM"
